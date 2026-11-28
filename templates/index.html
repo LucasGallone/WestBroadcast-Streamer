@@ -3458,6 +3458,10 @@
         { rx: /Silence detected on (.+)\./, rep: "Silence détecté sur $1." },
         { rx: /(.+) unreachable\. Switching to (.+)\./, rep: "$1 inaccessible. Bascule vers $2." },
         { rx: /(.+) unreachable\./, rep: "$1 inaccessible." },
+        { rx: /^Main Source unreachable: ([\s\S]+)/, rep: "Source Principale inaccessible : $1" },
+        { rx: /^Backup Source 1 unreachable: ([\s\S]+)/, rep: "Source de Secours 1 inaccessible : $1" },
+        { rx: /^Backup Source 2 unreachable: ([\s\S]+)/, rep: "Source de Secours 2 inaccessible : $1" },
+        { rx: /^(.+) unreachable: ([\s\S]+)/, rep: "$1 inaccessible : $2" },
         { rx: /Audio recovery triggered\. Switching back to (.+)\./, rep: "Rétablissement audio détecté. Bascule sur $1." },
         { rx: /Normal broadcasting has resumed on (.+)\./, rep: "$1 : Diffusion rétablie." },
         { rx: /Email sent: (.+)/, rep: "Mail envoyé : $1" },
@@ -3499,17 +3503,21 @@
             let t = text.trim();
             if(t === "") return text;
             
-            // 1. Dictionnaire exact
+            // 1. Exact dictionary
             if(fr_dict[t]) return text.replace(t, fr_dict[t]);
             
-            // 2. Éléments dynamiques (Logs, Scheduler, Uptime)
+            // 2. Dynamic elements (Logs, Scheduler, Uptime)
             for(let i=0; i<fr_regex.length; i++) {
                 if(fr_regex[i].rx.test(t)) {
-                    return text.replace(t, t.replace(fr_regex[i].rx, fr_regex[i].rep));
+                    let res = t.replace(fr_regex[i].rx, fr_regex[i].rep);
+                    res = res.replace(/\bMAIN SOURCE\b/g, "SOURCE PRINCIPALE")
+                             .replace(/\bBACKUP SOURCE 1\b/g, "SOURCE DE SECOURS 1")
+                             .replace(/\bBACKUP SOURCE 2\b/g, "SOURCE DE SECOURS 2");
+                    return text.replace(t, res);
                 }
             }
             
-            // 3. Préfixes dynamiques
+            // 3. Dynamic prefixes
             for(let key in fr_dict) {
                 if(t.startsWith(key) && key.length > 10) {
                     return text.replace(key, fr_dict[key]);

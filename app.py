@@ -452,13 +452,13 @@ _FFMPEG_ERR_WORDS = ('error', 'failed', 'invalid', 'refused', 'not found', 'unab
 
 class SourceChannel:
     def mark_unreachable(self, reason):
-        """Set UNREACHABLE and log why (once per distinct reason per minute, to avoid log spam)."""
+        """Set UNREACHABLE and log why (once per outage / distinct reason until the source plays again)."""
         self.status_text = "UNREACHABLE"
         detail = self.last_ffmpeg_error or (self.ffmpeg_tail[-1] if self.ffmpeg_tail else "")
         if detail and detail not in reason:
             reason = f"{reason} | ffmpeg: {detail[:300]}"
-        last_reason, last_t = self.last_unreachable_log
-        if reason != last_reason or time.time() - last_t > 60:
+        last_reason, _ = self.last_unreachable_log
+        if reason != last_reason:
             self.last_unreachable_log = (reason, time.time())
             try: name = CONFIG['sources'][self.index]['name']
             except Exception: name = f"Source {self.index + 1}"
@@ -573,6 +573,7 @@ class SourceChannel:
         self.status_color = "#999"
         self.codec_info = ""
         self.is_reconnecting = False
+        self.last_unreachable_log = ("", 0.0)
 
     def _probe_loop(self):
         while self.running:
@@ -931,12 +932,12 @@ class SourceChannel:
                                 in_err = e
                         if in_stream is None: raise in_err
                         with in_stream:
+                            self.last_unreachable_log = ("", 0.0)
                             while self.running: 
                                 self.last_data_time = time.time()
                                 time.sleep(0.1)
                     except Exception as e:
-                        add_internal_log(f"Input device error ({src.get('name', '')}): {e}", "ERROR")
-                        self.status_text = "UNREACHABLE"
+                        self.mark_unreachable(f"Input device error: {e}")
                     
                     self.is_reconnecting = True
                     time.sleep(5)
@@ -1134,6 +1135,7 @@ class SourceChannel:
                     if self.status_text == "BUFFERING":
                         self.status_text = "PLAYING"
                         self.play_start_time = time.time()
+                        self.last_unreachable_log = ("", 0.0)
 
                     self.last_data_time = time.time()
                     got_audio = True
@@ -1280,6 +1282,7 @@ class BroadcastEngine:
         self.silence_start = 0
         self.is_silence = False
         self.manual_log_triggered = False
+        self.auto_no_backup_logged = False
         self.recovery_timers = {0: 0, 1: 0, 2: 0}
         self.is_recovering = {0: False, 1: False, 2: False}
         
@@ -1291,7 +1294,7 @@ class BroadcastEngine:
         # SMTP timers
         self.smtp_last_sent = [0, 0, 0] # Timestamp for the most recent sending
         self.smtp_trigger_start = [0, 0, 0] # Delay start for the trigger
-        self.smtp_recovery_start = [0, 0, 0] # Délai before sending a recovery notification email
+        self.smtp_recovery_start = [0, 0, 0] # Delay before sending a recovery notification email
         self.smtp_active_error_type = [None, None, None] # Current error tracking
         self.smtp_alert_sent_for_current_fault = [False, False, False]
         
@@ -2134,12 +2137,15 @@ class BroadcastEngine:
                        
                        if old_idx != new_idx:
                            add_internal_log(f"{reason_msg}. Switching to {new_name}.", "WARNING")
-                       else:
+                           self.auto_no_backup_logged = False
+                       elif not self.auto_no_backup_logged:
                            add_internal_log(f"{reason_msg}.", "WARNING")
+                           self.auto_no_backup_logged = True
                        
                        self.silence_start = time.time()
                 else:
                     self.is_silence = False
+                    self.auto_no_backup_logged = False
 
                 # 6. Recovery logic
                 if self.current_source_idx != 0:
@@ -2786,6 +2792,10 @@ def logs_export():
                 (r"Silence detected on (.+)\.", r"Silence détecté sur \1."),
                 (r"(.+) unreachable\. Switching to (.+)\.", r"\1 inaccessible. Bascule vers \2."),
                 (r"(.+) unreachable\.", r"\1 inaccessible."),
+                (r"^Main Source unreachable: (.+)", r"Source Principale inaccessible : \1"),
+                (r"^Backup Source 1 unreachable: (.+)", r"Source de Secours 1 inaccessible : \1"),
+                (r"^Backup Source 2 unreachable: (.+)", r"Source de Secours 2 inaccessible : \1"),
+                (r"^(.+) unreachable: (.+)", r"\1 inaccessible : \2"),
                 (r"Audio recovery triggered\. Switching back to (.+)\.", r"Rétablissement audio détecté. Bascule sur \1."),
                 (r"Normal broadcasting has resumed on (.+)\.", r"\1 : Diffusion rétablie."),
                 (r"Email sent: (.+)", r"Mail envoyé : \1"),
@@ -2809,6 +2819,7 @@ def logs_export():
                         if new_evt != evt:
                             evt = new_evt
                             break
+                    evt = evt.replace("MAIN SOURCE", "SOURCE PRINCIPALE").replace("BACKUP SOURCE 1", "SOURCE DE SECOURS 1").replace("BACKUP SOURCE 2", "SOURCE DE SECOURS 2")
                             
                 yield f"{log['timestamp']} | {log['level']} | {evt}\n"
         else:
