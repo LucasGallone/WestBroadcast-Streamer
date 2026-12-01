@@ -303,6 +303,21 @@ def get_local_ip():
         s.close()
     return IP
 
+def prepare_rtp_uri(uri):
+    if not uri:
+        return uri
+    u = uri.strip()
+    if u.lower().startswith('rtp://') and 'localrtcpport=' not in u.lower() and 'local_rtcpport=' not in u.lower():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.bind(('', 0))
+                free_port = s.getsockname()[1]
+            sep = '&' if '?' in u else '?'
+            return f"{u}{sep}localrtcpport={free_port}"
+        except Exception:
+            pass
+    return u
+
 def build_icecast_auth_url(src):
     base = (src.get('icecast_url') or '').strip().rstrip('/')
     mount = (src.get('icecast_mount') or '').strip()
@@ -819,7 +834,7 @@ class SourceChannel:
                     else:
                         c = [ffmpeg_path, '-hide_banner', '-loglevel', 'debug', '-nostats', '-fflags', 'nobuffer', '-flags', 'low_delay', '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', rw_timeout, '-user_agent', 'VLC/3.0.0', '-icy', '1', '-i', url] + filter_arg
                 elif sched_target.startswith('rtp_mpegts:'):
-                    c = [ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-fflags', 'nobuffer', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '1000000', '-timeout', rw_timeout, '-i', sched_target.split(':', 1)[1]] + filter_arg
+                    c = [ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-fflags', 'nobuffer', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '1000000', '-timeout', rw_timeout, '-i', prepare_rtp_uri(sched_target.split(':', 1)[1])] + filter_arg
                 elif sched_target.startswith('rtp_sdp:'):
                     c = [ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,udp,rtp', '-i', sched_target.split(':', 1)[1]] + filter_arg
                 elif sched_target.startswith('satip:'):
@@ -1009,8 +1024,9 @@ class SourceChannel:
             elif src['type'] in ['rtp_mpegts', 'multiplex']:
                 if src['rtp_uri']:
                     valid = True
+                    rtp_target = prepare_rtp_uri(src['rtp_uri']) if src['type'] == 'rtp_mpegts' else src['rtp_uri']
                     # 'info' (not 'error') so the "Stream mapping" line reports the codec for UECP
-                    cmd = [ffmpeg_path, '-hide_banner', '-loglevel', 'info', '-nostats', '-fflags', 'nobuffer', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '1000000', '-timeout', rw_timeout, '-i', src['rtp_uri']] + filter_arg
+                    cmd = [ffmpeg_path, '-hide_banner', '-loglevel', 'info', '-nostats', '-fflags', 'nobuffer', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '1000000', '-timeout', rw_timeout, '-i', rtp_target] + filter_arg
                 else:
                     self.status_text = "NO CONFIG"
             elif src['type'] == 'rtp_sdp':
@@ -1084,7 +1100,7 @@ class SourceChannel:
 
             # UECP: add a passthrough copy of the compressed audio for the tap once this input's codec
             # is known (from a previous run's "Stream mapping" line) to be one that can carry UECP.
-            uecp_input = (cmd[cmd.index('-i') + 1], tuple(map_arg))
+            uecp_input = (src['rtp_uri'] if src['type'] == 'rtp_mpegts' else cmd[cmd.index('-i') + 1], tuple(map_arg))
             uecp_allowed = src['type'] in uecp.SOURCE_TYPES and uecp_input not in self.uecp_failed_inputs
             self.uecp_error = ""
             self.detected_codec = None
