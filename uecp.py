@@ -164,6 +164,58 @@ class Mp2UecpExtractor:
         pass
 
 
+# --- RTP header extension (satellite radio feeds over MPE, e.g. received with mpe2aac) ---
+
+RTP_EXT_SOURCE_LABEL = 'RTP header extension'
+
+
+def rtp_ext_may_carry_uecp(profile):
+    """False for the standard RFC 8285 extension profiles (one-byte 0xBEDE, two-byte 0x100x),
+    which carry other things (audio level, MID...); anything else may be the satellite layout."""
+    return profile is not None and profile != 0xBEDE and (profile & 0xFFF0) != 0x1000
+
+
+class RtpExtUecpExtractor:
+    """UECP carried in chunks inside the RTP header extension. In the extension data (after the
+    4-byte profile/length word):
+        [20:24] chunk ID - a chunk is repeated (same ID) until the next one is available
+        [25]    chunk length in bytes
+        [28:]   chunk data: a piece of a byte-stuffed FE..FF UECP frame
+    Chunks are taken once per ID and scanned bytewise, so a frame start/end inside a chunk and a
+    lost end-of-frame chunk are handled. Packets must be fed in sequence order."""
+
+    def __init__(self, on_frame):
+        self.on_frame = on_frame
+        self.last_id = None
+        self.msg = bytearray()
+        self.active = False
+        self.chunks = 0
+
+    def feed(self, ext):
+        if len(ext) < 29:
+            return
+        chunk_id = bytes(ext[20:24])
+        n = ext[25]
+        if n == 0 or 28 + n > len(ext) or chunk_id == self.last_id:
+            return
+        self.last_id = chunk_id
+        self.chunks += 1
+        for b in ext[28:28 + n]:
+            if b == 0xFE:                 # start of frame (never appears stuffed inside one)
+                self.msg = bytearray(b'\xFE')
+                self.active = True
+            elif self.active:
+                self.msg.append(b)
+                if b == 0xFF:
+                    self.active = False
+                    self.on_frame(bytes(self.msg))
+                elif len(self.msg) > MAX_FRAME:
+                    self.active = False
+
+    def close(self):
+        pass
+
+
 # --- AAC (aac_uecp DLL built from native/aac_uecp) ---
 
 _CALLBACK = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t)

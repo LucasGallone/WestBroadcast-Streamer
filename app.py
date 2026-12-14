@@ -38,6 +38,7 @@ else:
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 import uecp
+import rtp_ingest
 
 # --- 1. CONFIGURATION & LOGGING ---
 log = logging.getLogger('werkzeug')
@@ -51,6 +52,7 @@ CONFIG_FILE = 'config.json'
 SAMPLE_RATE = 48000
 CHANNELS = 2  # internal pipeline is always stereo; the output is mapped to the device's channel count
 BLOCK_SIZE = 1024 
+RTP_JITTER_SEC = 1.0   # playout cushion for sources fed by our own RTP receiver (bursty satellite/MPE feeds)
 
 BACKUP_DIR = 'backup-audio-files'
 os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -525,6 +527,78 @@ class SourceChannel:
         self.uecp_error = ""
         self.uecp_failed_inputs = set()     # inputs where ffmpeg rejected the copy output
 
+        # SDP sources: our own RTP receiver (see rtp_ingest.py), for streams ffmpeg can't play from the SDP alone
+        self.rtp_ingest = None              # rtp_ingest.RtpSdpIngest feeding the current ffmpeg process
+        self.staged_rtp_ingest = None       # probed, waiting for its ffmpeg process to be spawned
+        self.rtp_last_summary = {}          # sdp path -> last logged probe result (avoid log spam on reconnects)
+        self.rtp_probe_error = ""           # why the last SDP probe failed (for mark_unreachable)
+        # Playout jitter buffer (only for sources fed by our RTP receiver; 0 = play audio as it comes)
+        self.jitter_target = 0              # frames to have buffered before (re)starting playback
+        self.rebuffering = False
+        self.depth_avg = 0.0                # slow average of the buffered frames, for clock drift correction
+        self.drift_adjust = 0               # -1 / 0 / +1 frame per output block while correcting drift
+        self.underruns = 0                  # times the buffer ran dry (counted by the audio callback)
+        self.underruns_logged = 0
+        self.underrun_log_time = 0
+
+    def _probe_rtp_sdp(self, path):
+        """Probe an SDP source and stage the receiver for _spawn(). Returns ffmpeg input args, or None."""
+        self._close_rtp_ingest(staged_only=True)
+        def log(msg, level='INFO'):
+            if self.rtp_last_summary.get(path) != msg:
+                self.rtp_last_summary[path] = msg
+                add_internal_log(f"{CONFIG['sources'][self.index]['name']}: {msg}", level)
+        # UECP in the RTP header extension (satellite feeds): reassembled from every packet so it's
+        # ready the moment UECP is switched on; frames only enter the pipeline while it's enabled.
+        ext_uecp = uecp.RtpExtUecpExtractor(self._on_uecp_frame)
+        def on_extension(profile, data, rtp_ts):
+            if not uecp.rtp_ext_may_carry_uecp(profile): return
+            src = CONFIG['sources'][self.index]
+            if src.get('uecp_enabled') and src['type'] in uecp.SOURCE_TYPES:
+                ext_uecp.feed(data)
+            else:
+                ext_uecp.last_id = None   # resume cleanly when enabled
+                ext_uecp.active = False
+        self.rtp_probe_error = ""
+        try:
+            ing = rtp_ingest.RtpSdpIngest(path, log=log, on_extension=on_extension)
+        except Exception as e:
+            self.rtp_probe_error = f"invalid SDP file {path}: {e}"
+            return None
+        try:
+            ok = ing.probe(should_continue=lambda: self.running)
+        except OSError as e:
+            ing.close()
+            self.rtp_probe_error = f"cannot receive RTP on {ing.sdp.address}:{ing.sdp.port} ({e})"
+            return None
+        if not ok:
+            self.rtp_probe_error = f"no RTP packets received on {ing.sdp.address}:{ing.sdp.port} within {rtp_ingest.PROBE_SECONDS:g}s"
+            return None
+        self.staged_rtp_ingest = ing
+        if ing.codec_label: self.codec_info = ing.codec_label
+        if ing.needs_stdin:
+            # Satellite/MPE feeds arrive in bursts (gaps of several hundred ms): hold a cushion
+            self.jitter_target = int(RTP_JITTER_SEC * SAMPLE_RATE)
+            self.rebuffering = True
+            self.drift_adjust = 0
+        return ing.ffmpeg_input_args()
+
+    def _spawn(self, cmd):
+        """Start an ffmpeg process, connected to the staged RTP receiver if there is one."""
+        ing, self.staged_rtp_ingest = self.staged_rtp_ingest, None
+        stdin = subprocess.PIPE if ing and ing.needs_stdin else subprocess.DEVNULL
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=stdin)
+        if ing: ing.start(proc)
+        return proc, ing
+
+    def _close_rtp_ingest(self, staged_only=False):
+        for attr in (('staged_rtp_ingest',) if staged_only else ('staged_rtp_ingest', 'rtp_ingest')):
+            ing = getattr(self, attr)
+            setattr(self, attr, None)
+            if ing:
+                try: ing.close()
+                except Exception: pass
+
     def _on_uecp_frame(self, wire):
         # Called from the tap's reader thread
         if not uecp.crc_ok(wire):
@@ -533,11 +607,19 @@ class SourceChannel:
         self.uecp_frames += 1
         self.uecp_pending.add(self.queue.frames_in, wire)
 
+    def uecp_from_rtp_ext(self):
+        """True if this source's UECP comes from the RTP header extension of our own RTP receiver
+        (non-standard extension profile, as used by satellite radio feeds) rather than the audio."""
+        ing = self.staged_rtp_ingest or self.rtp_ingest
+        return bool(ing and ing.needs_stdin and uecp.rtp_ext_may_carry_uecp(ing.ext_profile))
+
     def _uecp_wanted_codec(self, codec):
         """Codec to tap for this source with the given input codec, or None (sets uecp_error)."""
         src = CONFIG['sources'][self.index]
         if not src.get('uecp_enabled') or src['type'] not in uecp.SOURCE_TYPES or not codec:
             return None
+        if self.uecp_from_rtp_ext():
+            return None   # taken from the RTP header extension instead (no ffmpeg audio tap needed)
         if codec not in uecp.SUPPORTED_CODECS:
             self.uecp_error = f"Codec is {uecp.codec_label(codec)} (MP2 or AAC required)"
             return None
@@ -579,6 +661,7 @@ class SourceChannel:
         if self.process:
             try: self.process.kill()
             except: pass
+        self._close_rtp_ingest()
         if self.thread:
             self.thread.join(timeout=0.5)
         with self.queue.mutex: self.queue.queue.clear()
@@ -767,6 +850,7 @@ class SourceChannel:
             self.last_data_time = time.time()
             # Flag reset at every attempt
             self.is_reconnecting = False
+            self.jitter_target = 0   # set again by _probe_rtp_sdp() if this attempt uses our RTP receiver
             
             src = CONFIG['sources'][self.index]
             
@@ -836,7 +920,10 @@ class SourceChannel:
                 elif sched_target.startswith('rtp_mpegts:'):
                     c = [ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-fflags', 'nobuffer', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '1000000', '-timeout', rw_timeout, '-i', prepare_rtp_uri(sched_target.split(':', 1)[1])] + filter_arg
                 elif sched_target.startswith('rtp_sdp:'):
-                    c = [ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,udp,rtp', '-i', sched_target.split(':', 1)[1]] + filter_arg
+                    sdp_path = sched_target.split(':', 1)[1]
+                    in_args = self._probe_rtp_sdp(sdp_path) if os.path.exists(sdp_path) else None
+                    if in_args: c = [ffmpeg_path, '-hide_banner', '-loglevel', 'error'] + in_args + filter_arg
+                    else: val = False
                 elif sched_target.startswith('satip:'):
                     parts = sched_target.split(':', 1)[1].split('|')
                     if len(parts) >= 7:
@@ -1031,8 +1118,18 @@ class SourceChannel:
                     self.status_text = "NO CONFIG"
             elif src['type'] == 'rtp_sdp':
                 if src['path'] and os.path.exists(src['path']):
-                    valid = True
-                    cmd = [ffmpeg_path, '-hide_banner', '-loglevel', 'info', '-nostats', '-protocol_whitelist', 'file,udp,rtp', '-i', src['path']] + filter_arg
+                    # Look at the actual packets first: real feeds often don't match their SDP
+                    # (wrong payload type, header extensions, raw ADTS...), see rtp_ingest.py
+                    self.status_text = "BUFFERING"
+                    in_args = self._probe_rtp_sdp(src['path'])
+                    if in_args:
+                        valid = True
+                        cmd = [ffmpeg_path, '-hide_banner', '-loglevel', 'info', '-nostats'] + in_args + filter_arg
+                    elif self.running:
+                        # No ffmpeg ran for this attempt: don't attach the previous run's ffmpeg output
+                        self.last_ffmpeg_error, self.last_cmd = "", []
+                        self.ffmpeg_tail.clear()
+                        self.mark_unreachable(self.rtp_probe_error or "RTP probe failed")
                 else:
                     self.status_text = "FILE ERROR"
             elif src['type'] == 'tone':
@@ -1101,6 +1198,8 @@ class SourceChannel:
             # UECP: add a passthrough copy of the compressed audio for the tap once this input's codec
             # is known (from a previous run's "Stream mapping" line) to be one that can carry UECP.
             uecp_input = (src['rtp_uri'] if src['type'] == 'rtp_mpegts' else cmd[cmd.index('-i') + 1], tuple(map_arg))
+            if self.staged_rtp_ingest and self.staged_rtp_ingest.needs_stdin:
+                uecp_input = (self.staged_rtp_ingest.sdp_path, ('rtp-es',))  # input is 'pipe:0': key by SDP instead
             uecp_allowed = src['type'] in uecp.SOURCE_TYPES and uecp_input not in self.uecp_failed_inputs
             self.uecp_error = ""
             self.detected_codec = None
@@ -1123,14 +1222,10 @@ class SourceChannel:
             self.status_text = "BUFFERING"
 
             try:
-                if sys.platform == "win32":
-                    self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-                else:
-                    self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-                
                 self.last_ffmpeg_error = ""
                 self.ffmpeg_tail.clear()
                 self.last_cmd = list(cmd)
+                self.process, self.rtp_ingest = self._spawn(cmd)
                 err_thread = threading.Thread(target=stderr_reader, args=(self.process, self), daemon=True)
                 err_thread.start()
                 
@@ -1156,6 +1251,13 @@ class SourceChannel:
                     self.last_data_time = time.time()
                     got_audio = True
 
+                    if self.underruns != self.underruns_logged and time.time() - self.underrun_log_time > 60:
+                        n = self.underruns - self.underruns_logged
+                        self.underruns_logged, self.underrun_log_time = self.underruns, time.time()
+                        ing = self.rtp_ingest
+                        lost = f" ({ing.packets_lost} RTP packets lost so far, {ing.packets_concealed} concealed)" if ing else ""
+                        add_internal_log(f"{CONFIG['sources'][self.index]['name']}: audio buffer ran dry {n} time(s), re-buffering {RTP_JITTER_SEC:g}s{lost}.", "WARNING")
+
                     # First time the codec is known: remember it, and relaunch ffmpeg if the UECP tap
                     # should be added or removed (normally only on the very first connection to an input)
                     if uecp_allowed and not uecp_checked and self.detected_codec:
@@ -1179,12 +1281,14 @@ class SourceChannel:
                                             if parts[8]: n_map = ['-map', f"0:i:{parts[8]}"]
                                             elif parts[7]: n_map = ['-map', f"0:p:{parts[7]}:a:0"]
                                     n_cmd.extend(n_map + ['-f', 's16le', '-ac', str(CHANNELS), '-ar', str(SAMPLE_RATE), '-acodec', 'pcm_s16le', 'pipe:1'])
-                                    n_proc = subprocess.Popen(n_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-                                    threading.Thread(target=stderr_reader, args=(n_proc, self), daemon=True).start()
-                                    
                                     if self.process:
                                         try: self.process.kill()
                                         except: pass
+                                    # Release the old RTP receiver before the new one is used (same port possible)
+                                    old_ing, self.rtp_ingest = self.rtp_ingest, None
+                                    if old_ing: old_ing.close()
+                                    n_proc, self.rtp_ingest = self._spawn(n_cmd)
+                                    threading.Thread(target=stderr_reader, args=(n_proc, self), daemon=True).start()
                                     self.process = n_proc
                                     target_path = n_tpath
                                     self.current_sched_target = new_target
@@ -1236,6 +1340,7 @@ class SourceChannel:
                     if self.process.poll() == 0: is_normal_eof = True
                     try: self.process.kill()
                     except: pass
+                self._close_rtp_ingest()
                 if tap:
                     # ffmpeg opened the copy output but exited before producing audio: it can't copy
                     # this input, so don't try again for it (until the engine restarts)
@@ -1901,12 +2006,14 @@ class BroadcastEngine:
         for i, ch in enumerate(self.channels):
             src = CONFIG['sources'][i]
             codec = ch.detected_codec
+            from_ext = ch.uecp_from_rtp_ext()
             info = {
                 'type_ok': src['type'] in uecp.SOURCE_TYPES,
                 'codec': uecp.codec_label(codec),
-                'supported': (codec in uecp.SUPPORTED_CODECS) if codec else None,
+                'supported': True if from_ext else ((codec in uecp.SUPPORTED_CODECS) if codec else None),
+                'via': uecp.RTP_EXT_SOURCE_LABEL if from_ext else '',
                 'enabled': bool(src.get('uecp_enabled')),
-                'active': ch.uecp_tap is not None,
+                'active': ch.uecp_tap is not None or (from_ext and bool(src.get('uecp_enabled'))),
                 'frames': ch.uecp_frames,
                 'crc_errors': ch.uecp_crc_errors,
                 'error': ch.uecp_error,
@@ -2216,6 +2323,26 @@ class BroadcastEngine:
 
             time.sleep(0.005)
 
+    def _jitter_control(self, ch, frames):
+        """Returns (hold, frames to take) for a channel with a jitter buffer. Called from the audio callback."""
+        depth = len(self.audio_buffer) + ch.queue.frames_in - ch.queue.frames_out
+        target = ch.jitter_target
+        if ch.rebuffering:
+            if depth < target:
+                return True, frames
+            ch.rebuffering = False
+            ch.depth_avg = float(depth)
+            ch.drift_adjust = 0
+        # ~30 s average: bursts average out, a slow clock difference between sender and sound card doesn't.
+        # Outside 0.6x-1.6x the target, take one frame more/less per block (~0.1%) until back at the target.
+        ch.depth_avg += (depth - ch.depth_avg) * min(1.0, frames / (30.0 * SAMPLE_RATE))
+        if ch.drift_adjust == 0:
+            if ch.depth_avg > target * 1.6: ch.drift_adjust = 1
+            elif ch.depth_avg < target * 0.6: ch.drift_adjust = -1
+        elif (ch.drift_adjust > 0) == (ch.depth_avg <= target):
+            ch.drift_adjust = 0
+        return False, frames + ch.drift_adjust
+
     def _audio_callback(self, outdata, frames, time_info, status):
         # Override logic for the Test Tone Generator (Enabled from the FM Settings)
         if CONFIG['fm'].get('tone_enabled'):
@@ -2246,8 +2373,14 @@ class BroadcastEngine:
             self.audio_buffer = np.zeros((0, CHANNELS), dtype=np.float32)
             self.last_played_idx = self.current_source_idx
 
+        # Jitter buffer (sources fed by our RTP receiver only): hold until the cushion is built,
+        # and take one frame more/less per block to follow the sender's clock
+        hold, need = False, frames
+        if ch.jitter_target:
+            hold, need = self._jitter_control(ch, frames)
+
         # Smart accumulation to meet the exact frame demand
-        while len(self.audio_buffer) < frames:
+        while not hold and len(self.audio_buffer) < need:
             try:
                 data = ch.queue.get_nowait()
                 if len(self.audio_buffer) == 0:
@@ -2258,13 +2391,21 @@ class BroadcastEngine:
                 break
 
         # If the buffer is still insufficient, clean silence is returned to avoid a NumPy crash.
-        if len(self.audio_buffer) < frames:
+        if hold or len(self.audio_buffer) < need:
+            if not hold and ch.jitter_target:
+                ch.underruns += 1        # ran dry: rebuild the whole cushion rather than stutter
+                ch.rebuffering = True
             outdata.fill(0)
             pk_src_l, pk_src_r, peak_l, peak_r = 0.0, 0.0, 0.0, 0.0
         else:
             # Extraction of the exact block size (Adapts to 441, 480, 1024, 2048, 4096, etc.)
-            data_to_process = self.audio_buffer[:frames]
-            self.audio_buffer = self.audio_buffer[frames:]
+            data_to_process = self.audio_buffer[:need]
+            self.audio_buffer = self.audio_buffer[need:]
+            if need != frames:
+                # Drift correction: stretch/squeeze the block by one frame (linear interpolation)
+                pos = np.linspace(0, need - 1, frames)
+                src_pos = np.arange(need)
+                data_to_process = np.column_stack([np.interp(pos, src_pos, data_to_process[:, c]) for c in range(data_to_process.shape[1])]).astype(np.float32)
 
             gain_in = 10 ** (CONFIG['sources'][self.current_source_idx]['gain'] / 20.0)
             input_sig = data_to_process * gain_in
