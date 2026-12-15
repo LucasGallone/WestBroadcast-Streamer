@@ -4,6 +4,7 @@ import time
 import json
 import collections
 import subprocess
+import shutil
 import threading
 import webbrowser
 import queue
@@ -284,6 +285,82 @@ def get_restarting_page(message, redirect_url="'/'"):
     """
 
 # --- 3. HELPERS ---
+def app_dir():
+    """Folder of the application (of the executable when frozen)."""
+    if getattr(sys, 'frozen', False): return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+def find_tool(name):
+    """Full path of an external tool such as ffmpeg/ffprobe, or None if it can't be found.
+    The copy next to the app wins (ffmpeg.exe on Windows), then the PATH (e.g. /usr/bin/ffmpeg on Linux).
+    On Linux the bundled .exe files are ignored: they are Windows binaries."""
+    exe = name + '.exe' if sys.platform == 'win32' else name
+    local = os.path.join(app_dir(), exe)
+    if os.path.isfile(local) and (sys.platform == 'win32' or os.access(local, os.X_OK)):
+        return local
+    return shutil.which(name)
+
+IS_LINUX = sys.platform.startswith('linux')
+UI_FONT = "Segoe UI" if sys.platform == 'win32' else "DejaVu Sans"  # Tk window font (Segoe UI is Windows-only)
+# ALSA plugin PCMs that only clutter the device list (prefix match, so surround40/51/71 are all covered).
+# 'default', 'pipewire', 'pulse', user-defined PCMs and the real "(hw:N,M)" devices are kept.
+ALSA_HIDDEN_PCMS = ('sysdefault', 'front', 'surround', 'iec958', 'dmix', 'dsnoop', 'spdif', 'hdmi',
+                    'lavrate', 'samplerate', 'speexrate', 'upmix', 'vdownmix')
+# Named ALSA PCMs to fall back to when there is no default output or the chosen one won't open
+ALSA_FALLBACK_PCMS = ('pipewire', 'pulse', 'default')
+ALSA_MAX_LATENCY = 0.5  # seconds; ALSA can refuse very large period/buffer requests on hw: devices
+_HW_SUFFIX_RE = re.compile(r'\s*\((?:plug)?hw:\d+,\d+\)$')
+
+def alsa_pcm_hidden(dev_name):
+    """True for ALSA plugin aliases that are hidden from the device list on Linux."""
+    if '(hw:' in dev_name: return False
+    base = dev_name.split(':')[0].strip().lower()
+    return base.startswith(ALSA_HIDDEN_PCMS)
+
+def strip_hw_suffix(label):
+    """'[ALSA] USB Audio: - (hw:2,0)' -> '[ALSA] USB Audio: -': USB card numbers can change between boots."""
+    return _HW_SUFFIX_RE.sub('', label)
+
+def restart_process():
+    """Restart the whole application from a background thread, 1 s later (so the HTTP response goes out first).
+    Windows: start a new process and exit, as before.
+    Linux/POSIX: free the audio device and ffmpeg children, then exec in place. The process keeps its PID
+    and its terminal (the launcher exec's into the app), and a hw: device is closed before the new image opens it."""
+    def worker():
+        time.sleep(1)
+        args = sys.argv[1:]
+        if '--is-restart' not in args: args.append('--is-restart')
+        if os.name != 'posix':
+            subprocess.Popen([sys.executable] + sys.argv[:1] + args)
+            os._exit(0)
+        try:
+            for ch in engine.channels: ch.stop()
+        except Exception: pass
+        if engine.stream is not None:
+            try: engine.stream.stop()
+            except Exception: pass
+            try: engine.stream.close()
+            except Exception: pass
+            engine.stream = None
+        try:
+            sys.stdout.flush(); sys.stderr.flush()
+        except Exception: pass
+        # Werkzeug makes its listening socket inheritable (for its reloader): it would survive the exec and
+        # keep the HTTP port busy, so the new web server can't bind. Close such descriptors on exec.
+        try: fds = [int(f) for f in os.listdir('/proc/self/fd')]
+        except (OSError, ValueError): fds = range(3, 4096)
+        for fd in fds:
+            if fd <= 2: continue
+            try:
+                if os.get_inheritable(fd): os.set_inheritable(fd, False)
+            except OSError: pass
+        os.environ.pop('WERKZEUG_SERVER_FD', None)
+        if getattr(sys, 'frozen', False):
+            os.execv(sys.executable, [sys.executable] + args)
+        # argv[0] may be relative to the folder the app was started from: the cwd has changed since
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + args)
+    threading.Thread(target=worker).start()
+
 def get_audio_files_info():
     files = []
     if not os.path.exists(BACKUP_DIR): return files
@@ -661,6 +738,8 @@ class SourceChannel:
         if self.process:
             try: self.process.kill()
             except: pass
+            try: self.process.wait(timeout=2)  # reap it, so killed ffmpeg processes don't pile up as zombies on Linux
+            except: pass
         self._close_rtp_ingest()
         if self.thread:
             self.thread.join(timeout=0.5)
@@ -740,14 +819,8 @@ class SourceChannel:
                     
                     if target:
                         try:
-                            # Detecting the absolute path of the application folder
-                            if getattr(sys, 'frozen', False):
-                                base_path = os.path.dirname(sys.executable)
-                            else:
-                                base_path = os.path.dirname(os.path.abspath(__file__))
-                            
-                            exe_name = 'ffprobe.exe' if sys.platform == 'win32' else 'ffprobe'
-                            ffprobe_path = os.path.join(base_path, exe_name)
+                            ffprobe_path = find_tool('ffprobe')
+                            if not ffprobe_path: raise FileNotFoundError("ffprobe not found")
 
                             header_args = []
                             if src['type'] == 'icecast_auth':
@@ -778,7 +851,9 @@ class SourceChannel:
             time.sleep(5)   
 
     def get_status_display(self, is_active, is_silence_detected):
-        # 1ST PRIORITY: Unreachable stream case
+        # 1ST PRIORITY: ffmpeg not installed (nothing can play), then unreachable stream
+        if self.status_text == "FFMPEG MISSING":
+            return "FFMPEG MISSING", "#8B0000"
         if self.status_text == "UNREACHABLE":
             return "UNREACHABLE", "#8B0000"
 
@@ -1049,11 +1124,8 @@ class SourceChannel:
                     time.sleep(1)
                     continue
 
-            # Detecting the absolute path for FFmpeg
-            if getattr(sys, 'frozen', False): base_path = os.path.dirname(sys.executable)
-            else: base_path = os.path.dirname(os.path.abspath(__file__))
-            ffmpeg_exe = 'ffmpeg.exe' if sys.platform == 'win32' else 'ffmpeg'
-            ffmpeg_path = os.path.join(base_path, ffmpeg_exe)
+            # None if ffmpeg is missing: checked once the source is known to be configured (below)
+            ffmpeg_path = find_tool('ffmpeg')
 
             target_path = None
             start_pos = 0.0
@@ -1183,6 +1255,16 @@ class SourceChannel:
 
             if not valid:
                 time.sleep(1)
+                continue
+
+            if ffmpeg_path is None:
+                # Report it once, instead of an UNREACHABLE loop that hides the real cause
+                self._close_rtp_ingest(staged_only=True)
+                if self.status_text != "FFMPEG MISSING":
+                    add_internal_log(f"{src['name']}: ffmpeg not found (looked next to the app and on the PATH). "
+                                     f"Install ffmpeg (e.g. 'sudo apt install ffmpeg') and restart.", "ERROR")
+                self.status_text = "FFMPEG MISSING"
+                time.sleep(5)
                 continue
 
             map_arg = []
@@ -1467,6 +1549,47 @@ class BroadcastEngine:
     def get_codecs(self):
         return [ch.codec_info for ch in self.channels]
 
+    def _alsa_fallback_outputs(self):
+        """Device ids of the named ALSA PCMs in ALSA_FALLBACK_PCMS that exist, in that order."""
+        found = {}
+        try:
+            host_apis = sd.query_hostapis()
+            for i, d in enumerate(sd.query_devices()):
+                if d['max_output_channels'] < 1: continue
+                if 'ALSA' not in host_apis[d['hostapi']]['name'].upper(): continue
+                if d['name'] in ALSA_FALLBACK_PCMS and d['name'] not in found:
+                    found[d['name']] = i
+        except Exception:
+            pass
+        return [(found[n], n) for n in ALSA_FALLBACK_PCMS if n in found]
+
+    def _default_output_device(self):
+        """The system default output. On Linux PortAudio often has none (-1): use a named ALSA PCM then."""
+        try: dev = sd.default.device[1]
+        except Exception: dev = -1
+        if IS_LINUX and (dev is None or int(dev) < 0):
+            for dev_id, name in self._alsa_fallback_outputs():
+                add_internal_log(f"No default output device: using [ALSA] {name}.", "SYSTEM")
+                return dev_id
+        return dev
+
+    def _find_output_device(self, label):
+        """Device id for a saved '[HostAPI] name' label, or None. If there is no exact match, retry without
+        the '(hw:N,M)' suffix, so a USB card that came back with another card number is still found."""
+        query = sd.query_devices()
+        host_apis = sd.query_hostapis()
+        # Inputs and outputs often share a name (e.g. "Line 1/2"): only match outputs
+        outputs = [(i, f"[{host_apis[d['hostapi']]['name']}] {d['name']}") for i, d in enumerate(query) if d['max_output_channels'] >= 1]
+        for i, name in outputs:
+            if name == label: return i
+        stripped = strip_hw_suffix(label)
+        if stripped != label:
+            for i, name in outputs:
+                if strip_hw_suffix(name) == stripped:
+                    add_internal_log(f"Output device '{label}' not found, using '{name}' (same card, new ALSA number).", "WARNING")
+                    return i
+        return None
+
     def start_audio_stream(self):
         try:
             device = CONFIG['audio']['output_device']
@@ -1475,26 +1598,32 @@ class BroadcastEngine:
                     if isinstance(device, int) or (isinstance(device, str) and device.isdigit()):
                         device = int(device)
                     else:
-                        target_id = None
-                        query = sd.query_devices()
-                        host_apis = sd.query_hostapis()
-                        for i, d in enumerate(query):
-                            # Inputs and outputs often share a name (e.g. "Line 1/2"): only match outputs
-                            if d['max_output_channels'] < 1: continue
-                            api_name = host_apis[d['hostapi']]['name']
-                            dev_name = f"[{api_name}] {d['name']}"
-                            if dev_name == device:
-                                target_id = i
-                                break
+                        target_id = self._find_output_device(device)
                         if target_id is None:
                             add_internal_log(f"Output device '{device}' not found, using system default output.", "WARNING")
-                        device = target_id if target_id is not None else sd.default.device[1]
+                        device = target_id if target_id is not None else self._default_output_device()
                 except:
-                    device = sd.default.device[1]
+                    device = self._default_output_device()
             else:
-                device = sd.default.device[1]
+                device = self._default_output_device()
 
-            self._open_output_stream(device)
+            try:
+                self._open_output_stream(device)
+            except Exception as e:
+                # Linux: if the chosen/default device won't open (e.g. a hw: card held by PipeWire),
+                # fall back to the sound server's ALSA PCMs rather than staying silent
+                fallbacks = [(i, n) for i, n in self._alsa_fallback_outputs() if i != device] if IS_LINUX else []
+                if not fallbacks: raise
+                add_internal_log(f"Audio Output Error: {str(e)}", "ERROR")
+                logging.error(f"Audio Output Error: {e}")
+                for dev_id, name in fallbacks:
+                    try:
+                        self._open_output_stream(dev_id)
+                        add_internal_log(f"Falling back to output [ALSA] {name}.", "WARNING")
+                        return
+                    except Exception as e2:
+                        e = e2
+                raise e
 
         except Exception as e:
             add_internal_log(f"Audio Output Error: {str(e)}", "ERROR")
@@ -1537,7 +1666,7 @@ class BroadcastEngine:
 
         if dev_info and int(dev_info.get('max_output_channels') or 0) < 1:
             add_internal_log(f"Device #{device} '{dev_info.get('name')}' has no output channels, using system default output.", "WARNING")
-            device = sd.default.device[1]
+            device = self._default_output_device()
             base['device'] = device
             try:
                 dev_info = sd.query_devices(device)
@@ -1545,12 +1674,14 @@ class BroadcastEngine:
             except Exception:
                 dev_info, host_api = {}, ''
 
+        is_alsa = 'ALSA' in host_api
         if 'WDM-KS' in host_api or 'WASAPI' in host_api:
             base['blocksize'] = 0
             base['latency'] = 'low'
         else:
             base['blocksize'] = BLOCK_SIZE
             base['latency'] = float(CONFIG['audio'].get('output_latency_ms', 1000)) / 1000.0
+            if is_alsa: base['latency'] = min(base['latency'], ALSA_MAX_LATENCY)
 
         attempts = [(r, c, None) for r, c in self._output_format_candidates(dev_info, host_api)]
         # Last resort on WASAPI: let Windows resample/remix from a plain 48 kHz stereo stream
@@ -1558,16 +1689,25 @@ class BroadcastEngine:
             try: attempts.append((48000, CHANNELS, sd.WasapiSettings(auto_convert=True)))
             except Exception: pass
 
-        rounds = 3 if 'WASAPI' in host_api else 1  # WASAPI endpoints can be briefly busy after a close
+        # Settings changed for each round. WASAPI endpoints can be briefly busy after a close: retry the same.
+        # ALSA may refuse the requested buffer size: retry with PortAudio's own 'high' latency.
+        if 'WASAPI' in host_api: rounds = [{}, {}, {}]
+        elif is_alsa: rounds = [{}, {'latency': 'high'}]
+        else: rounds = [{}]
         last_err = None
-        for rnd in range(rounds):
+        busy = False
+        for rnd, override in enumerate(rounds):
             for rate, ch, extra in attempts:
-                kwargs = dict(base, samplerate=rate, channels=ch)
+                kwargs = dict(base, samplerate=rate, channels=ch, **override)
                 if extra is not None: kwargs['extra_settings'] = extra
                 try:
                     stream = sd.OutputStream(**kwargs)
                 except Exception as e:
                     last_err = e
+                    # ALSA "Device unavailable": the card is held by another process. Every format will fail the same way.
+                    if is_alsa and ('-9985' in str(e) or 'unavailable' in str(e).lower()):
+                        busy = True
+                        break
                     continue
                 # Commit the format before the callback can run
                 SAMPLE_RATE = int(rate)
@@ -1586,10 +1726,15 @@ class BroadcastEngine:
                 note = " (Windows auto-convert)" if extra is not None else ""
                 add_internal_log(f"Audio output opened at {SAMPLE_RATE} Hz, {self.out_channels} ch{note}.", "SYSTEM")
                 return
-            if rnd < rounds - 1:
+            if busy: break
+            if rnd < len(rounds) - 1 and 'WASAPI' in host_api:
                 time.sleep(1.0)
 
         desc = f"#{device} [{host_api or '?'}] {dev_info.get('name', '?')} (reports {dev_info.get('max_output_channels', '?')} out ch, {dev_info.get('default_samplerate', '?')} Hz)"
+        if busy:
+            hint = ("card is in use (PipeWire/PulseAudio?) -- choose [ALSA] pipewire/default or stop the sound server"
+                    if '(hw:' in str(dev_info.get('name', '')) else "device is in use by another program")
+            raise RuntimeError(f"{last_err} -- {desc}: {hint}")
         raise RuntimeError(f"{last_err} -- no rate/channel combination accepted by {desc}")
 
     def _write_output(self, outdata, stereo):
@@ -2630,9 +2775,15 @@ def index():
     try:
         query = sd.query_devices()
         host_apis = sd.query_hostapis()
+        current_out = CONFIG['audio'].get('output_device')
+        current_ins = {s.get('input_device') for s in CONFIG['sources']}
         for i, d in enumerate(query):
             api_name = host_apis[d['hostapi']]['name']
-            if d['max_output_channels'] > 0: 
+            # Linux: hide ALSA plugin aliases (but never a device that is currently selected)
+            if IS_LINUX and 'ALSA' in api_name.upper() and alsa_pcm_hidden(d['name']) \
+                    and f"[{api_name}] {d['name']}" != current_out and i not in current_ins:
+                continue
+            if d['max_output_channels'] > 0:
                 devs.append({'id': i, 'name': f"[{api_name}] {d['name']}"})
             if d['max_input_channels'] > 0:
                 in_devs.append({'id': i, 'name': f"[{api_name}] {d['name']}"})
@@ -2657,10 +2808,9 @@ def probe_programs():
     url = request.form.get('url')
     if not url: return jsonify({'status': 'error', 'message': 'No URL/URI provided'})
     try:
-        if getattr(sys, 'frozen', False): base_path = os.path.dirname(sys.executable)
-        else: base_path = os.path.dirname(os.path.abspath(__file__))
-        exe_name = 'ffprobe.exe' if sys.platform == 'win32' else 'ffprobe'
-        ffprobe_path = os.path.join(base_path, exe_name)
+        ffprobe_path = find_tool('ffprobe')
+        if not ffprobe_path:
+            return jsonify({'status': 'error', 'message': 'ffprobe not found (install ffmpeg)'})
 
         # Uses FFprobe to read the multiplex table and extract specific program IDs and names
         cmd = [ffprobe_path, '-v', 'quiet', '-print_format', 'json', '-show_programs', '-analyzeduration', '5000000', '-probesize', '5000000', url]
@@ -3145,13 +3295,7 @@ def update_security():
         
         if old_port != new_port:
             add_internal_log(f"HTTP Port changed from {old_port} to {new_port}. System restart requested.", "SYSTEM")
-            def restart_thread():
-                time.sleep(1)
-                args = sys.argv.copy()
-                if '--is-restart' not in args: args.append('--is-restart')
-                subprocess.Popen([sys.executable] + args)
-                os._exit(0)
-            threading.Thread(target=restart_thread).start()
+            restart_process()
             redirect_js = f"window.location.protocol + '//' + window.location.hostname + ':{new_port}/'"
             return get_restarting_page("HTTP Port modified. The decoder is restarting... Please wait.", redirect_js)
             
@@ -3165,13 +3309,7 @@ def sys_restart():
         return get_perm_err(), 403
         
     add_internal_log("System restart requested.", "SYSTEM")
-    def restart_thread():
-        time.sleep(1)
-        args = sys.argv.copy()
-        if '--is-restart' not in args: args.append('--is-restart')
-        subprocess.Popen([sys.executable] + args)
-        os._exit(0)
-    threading.Thread(target=restart_thread).start()
+    restart_process()
     return get_restarting_page("The decoder is restarting... Please wait.")
 
 @app.route('/sys_restore')
@@ -3181,13 +3319,7 @@ def sys_restore():
     CONFIG = DEFAULT_CONFIG.copy() 
     save_config(DEFAULT_CONFIG)    
     add_internal_log("Factory restore requested.", "SYSTEM")
-    def restart_thread():
-        time.sleep(1)
-        args = sys.argv.copy()
-        if '--is-restart' not in args: args.append('--is-restart')
-        subprocess.Popen([sys.executable] + args)
-        os._exit(0)
-    threading.Thread(target=restart_thread).start()
+    restart_process()
     return get_restarting_page("Resetting the decoder to factory settings... Please wait.")
 
 @app.route('/sys_export')
@@ -3217,13 +3349,7 @@ def sys_import():
     if file:
         file.save(CONFIG_FILE)
         add_internal_log("Configuration imported.", "SYSTEM")
-        def restart_thread():
-            time.sleep(1)
-            args = sys.argv.copy()
-            if '--is-restart' not in args: args.append('--is-restart')
-            subprocess.Popen([sys.executable] + args)
-            os._exit(0)
-        threading.Thread(target=restart_thread).start()
+        restart_process()
         return get_restarting_page("The configuration file has been imported successfully. Restarting the decoder...")
     return "Error"
 
@@ -3341,9 +3467,16 @@ def start_gui():
     root.title("WestBroadcast Streamer")
     
     try:
-        icon_path = os.path.join('static', 'favicon.ico')
-        if os.path.exists(icon_path):
-            root.iconbitmap(icon_path)
+        if sys.platform == 'win32':
+            icon_path = os.path.join('static', 'favicon.ico')
+            if os.path.exists(icon_path):
+                root.iconbitmap(icon_path)
+        else:
+            # X11/Wayland can't use .ico files: use the PNG copy (kept referenced so Tk doesn't drop it)
+            icon_path = os.path.join('static', 'favicon.png')
+            if os.path.exists(icon_path):
+                root._icon_img = tk.PhotoImage(file=icon_path)
+                root.iconphoto(True, root._icon_img)
     except:
         pass
         
@@ -3387,11 +3520,11 @@ def start_gui():
     txt_btn = "CLIQUEZ ICI POUR ACCÉDER À L'INTERFACE WEB\n(Identifiants par défaut : admin/admin)" if lang == 'fr' else "CLICK HERE TO ACCESS THE WEBSERVER INTERFACE\n(Default credentials: admin/admin)"
     txt_ip = f"IP : {ip}" if lang == 'fr' else f"IP: {ip}"
     
-    tk.Label(root, text=txt_running, fg="#198754", bg="#eef2f5", font=("Segoe UI", 13, "bold")).pack(pady=(20, 5))
-    tk.Label(root, text=txt_keep_open, fg="#dc3545", bg="#eef2f5", font=("Segoe UI", 9)).pack(pady=(0, 10))
-    tk.Label(root, text=txt_ip, fg="#555", bg="#eef2f5", font=("Segoe UI", 11)).pack(pady=(0, 15))
+    tk.Label(root, text=txt_running, fg="#198754", bg="#eef2f5", font=(UI_FONT, 13, "bold")).pack(pady=(20, 5))
+    tk.Label(root, text=txt_keep_open, fg="#dc3545", bg="#eef2f5", font=(UI_FONT, 9)).pack(pady=(0, 10))
+    tk.Label(root, text=txt_ip, fg="#555", bg="#eef2f5", font=(UI_FONT, 11)).pack(pady=(0, 15))
     
-    btn = tk.Button(root, text=txt_btn, bg="#3c8dbc", fg="white", activebackground="#337ab7", activeforeground="white", font=("Segoe UI", 9, "bold"), relief=tk.FLAT, cursor="hand2", command=lambda: webbrowser.open(f"http://localhost:{port}"))
+    btn = tk.Button(root, text=txt_btn, bg="#3c8dbc", fg="white", activebackground="#337ab7", activeforeground="white", font=(UI_FONT, 9, "bold"), relief=tk.FLAT, cursor="hand2", command=lambda: webbrowser.open(f"http://localhost:{port}"))
     btn.pack(fill=tk.X, padx=40, pady=(0, 20), ipadx=10, ipady=6)
     
     ind_frame = tk.Frame(root, bg="#eef2f5")
@@ -3404,7 +3537,7 @@ def start_gui():
         c = tk.Canvas(f, width=14, height=14, bg="#eef2f5", highlightthickness=0)
         c.pack(side=tk.LEFT, padx=(0, 5))
         oval = c.create_oval(1, 1, 13, 13, fill="#adb5bd", outline="#adb5bd")
-        l = tk.Label(f, text="", bg="#eef2f5", fg="#444", font=("Segoe UI", 8, "bold"))
+        l = tk.Label(f, text="", bg="#eef2f5", fg="#444", font=(UI_FONT, 8, "bold"))
         l.pack(side=tk.LEFT)
         indicators.append((c, oval, l))
 
@@ -3486,6 +3619,13 @@ def start_gui():
     root.mainloop()
 
 if __name__ == '__main__':
+    for _tool in ('ffmpeg', 'ffprobe'):
+        _path = find_tool(_tool)
+        if _path:
+            add_internal_log(f"Using {_tool}: {_path}", "SYSTEM")
+        else:
+            add_internal_log(f"{_tool} not found next to the app or on the PATH: sources will not play. Install ffmpeg and restart.", "ERROR")
+            logging.error(f"{_tool} not found next to the app or on the PATH")
     threading.Thread(target=socket_emit_loop, daemon=True).start()
     threading.Thread(target=lambda: socketio.run(app, host='0.0.0.0', port=CONFIG['server']['port'], debug=False, use_reloader=False), daemon=True).start()
     print(f"--- WEBSERVER NOW READY ON PORT {CONFIG['server']['port']} ---")
