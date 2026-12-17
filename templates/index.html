@@ -1251,7 +1251,7 @@
 
                     <div id="uecp-wrapper-{{i}}" {% if cfg.sources[i].type not in uecp_source_types %}style="margin-top:15px; border-top:1px solid #eee; padding-top:10px; display:none;"{% else %}style="margin-top:15px; border-top:1px solid #eee; padding-top:10px;"{% endif %}>
                         <div class="form-row">
-                            <label style="flex: 0 0 280px; display: block; line-height: 1.4;">Extract the UECP (RDS) carried in the audio and send it&#10;to a RDS encoder:<span class="info-icon-blue" style="vertical-align: middle; margin-top: -2px;" data-tooltip="Extracts the UECP frames carried in MP2 ancillary data or in AAC (ADTS or LATM) data stream elements, and sends them unmodified to an RDS encoder over TCP, UDP or a serial port.&#10;&#10;Can only be enabled if the source is in MP2 or AAC format.&#10;&#10;Frames with a bad CRC are ignored.">i</span></label>
+                            <label style="flex: 0 0 280px; display: block; line-height: 1.4;">Extract the UECP (RDS) carried in the audio and send it&#10;to a RDS encoder:<span class="info-icon-blue" style="vertical-align: middle; margin-top: -2px;" data-tooltip="Extracts the UECP frames carried in MP2 ancillary data or in AAC (ADTS or LATM) data stream elements, and sends them unmodified to an RDS encoder over TCP, UDP or a serial port.&#10;&#10;For RTP (SDP) satellite radio feeds that carry UECP in the RTP header extension, the frames are taken from there instead.&#10;&#10;Can only be enabled if the source is in MP2 or AAC format, or carries UECP in its RTP header extension.&#10;&#10;Frames with a bad CRC are ignored.">i</span></label>
                             <input type="checkbox" name="uecp_enabled{{i}}" id="uecp-enabled-{{i}}" onclick="toggleUecp('{{i}}', this)" {{ 'checked' if cfg.sources[i].uecp_enabled else 'disabled' }}>
                         </div>
                         <div id="uecp-status-{{i}}" style="font-size: 0.8rem; color: #666; margin: 0 0 8px 0;"></div>
@@ -1580,9 +1580,9 @@
         if (u.type_ok) {
             if (u.supported === null) txt = 'Codec: waiting for the source to play...';
             else if (!u.supported) txt = 'Codec: ' + u.codec + ' - UECP requires MP2 or AAC';
-            else if (!u.enabled) txt = 'Codec: ' + u.codec + ' - UECP extraction available';
+            else if (!u.enabled) txt = 'Codec: ' + u.codec + ' - UECP extraction available' + (u.via ? ' (from the ' + u.via + ')' : '');
             else {
-                txt = 'Codec: ' + u.codec + ' | UECP frames: ' + u.frames + ' (' + u.crc_errors + ' bad CRC dropped) | Sent: ' + u.sent;
+                txt = 'Codec: ' + u.codec + (u.via ? ' | UECP from the ' + u.via : '') + ' | UECP frames: ' + u.frames + ' (' + u.crc_errors + ' bad CRC dropped) | Sent: ' + u.sent;
                 if (u.output) txt += ' | ' + u.output;
             }
             if (u.enabled && u.error) txt += ' | ' + u.error;
