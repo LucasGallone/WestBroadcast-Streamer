@@ -12,10 +12,10 @@ The decoder is configured and monitored via a secure web interface.
 <br>
 WestBroadcast Streamer runs as a portable installer. This means you can use it anywhere, even from an external hard drive or a USB drive. 
 - - -
-<b>⚠️ For now, the decoder only works on Windows. Optimizations are needed so that the project can run on Linux.</b>
+<b>The decoder runs on Windows and, in beta, on Linux.</b>
 <br>
 <br>
-This software has been tested on several computers running Windows 10 and 11, with success.
+This software has been tested on several computers running Windows 10 and 11, with success. Linux support is newer and has been tested on Linux Mint 22 (Ubuntu 24.04 base) so far: see section "1b. Installation instructions for Linux (beta)" below and [docs/LINUX.md](docs/LINUX.md).
 <br>
 Any feedback regarding other operating systems is welcome!
 
@@ -84,6 +84,26 @@ Even if nothing appears to be happening on the terminal, please wait until the p
 A Python window will open, displaying your machine's IP address, the port used by the webserver, and the default login credentials.
 <br>
 Be sure to keep this window open on the host machine (it's used for audio output), as well as the terminal!
+## ⚙️ 1b. Installation instructions for Linux (beta)
+-> Download or clone the repository, as for Windows.
+<br>
+<br>
+-> Install the system packages the decoder needs. On Debian, Ubuntu, Linux Mint or Raspberry Pi OS:
+```bash
+sudo apt install python3 python3-venv python3-tk libportaudio2 ffmpeg
+```
+(Fedora and Arch package names are in [docs/LINUX.md](docs/LINUX.md).)
+<br>
+<br>
+-> From the decoder folder, run `./Launcher.sh`.
+<br>
+On the first start it installs the Python dependencies in a local `.venv` folder inside the decoder folder (nothing is installed system-wide), then starts the decoder. If something is missing, it prints the command to install it.
+<br>
+<br>
+-> In the web interface, choose `[ALSA] pipewire` (or `[ALSA] default`) as the output device on a normal desktop, or `[ALSA] <your card> (hw:N,M)` for direct, bit-exact output.
+<br>
+<br>
+Choosing an output device, freeing a card from PipeWire, serial ports and building the AAC UECP library are explained in [docs/LINUX.md](docs/LINUX.md).
 ## ⚙️ 2. Configuration
 You must configure the decoder via the web interface.
 <br>
@@ -94,7 +114,7 @@ The default port is 8090 and the credentials are admin / admin.
 <br>
 For more details, [visit the Wiki section by clicking here.](https://github.com/LucasGallone/WestBroadcast-Streamer/wiki)
 ## 🚀 3. Starting the decoder after the initial setup
-For the next startups, simply run `Launch.bat` as you did during the initial installation.
+For the next startups, simply run `Launcher.bat` (`./Launcher.sh` on Linux) as you did during the initial installation.
 <br>
 At each startup, the script checks that all required dependencies are present on your machine, then starts the audio engine and the webserver.
 ## 💡 Troubleshooting
@@ -144,15 +164,17 @@ This project uses the following libraries, automatically installed by the Launch
 <br>
 • pySerial: BSD-3-Clause License.
 - - -
-### UECP (RDS) forwarding and aac_uecp_x64.dll
+### UECP (RDS) forwarding and the AAC UECP library (aac_uecp_x64.dll / aac_uecp.so)
 Sources playing MP2 or AAC (ADTS or LATM) audio can forward the UECP frames carried inside the audio (MP2 ancillary data, AAC data stream elements) to an RDS encoder, over TCP, UDP or a serial port.
 <br>
 Anything the encoder sends back is read and ignored. Only the source on air forwards (optionally delayed to match its audio), and frames with a bad CRC are dropped.
 <br>
 <br>
-AAC extraction uses `aac_uecp_x64.dll`, built from `native/aac_uecp` (FAAD2-based decoder from UecpBridge).
+AAC extraction uses a small library built from `native/aac_uecp` (FAAD2-based decoder from UecpBridge): `aac_uecp_x64.dll` on Windows (included), `aac_uecp.so` on Linux (built on your machine).
 <br>
-To rebuild it: `cmake -S native/aac_uecp -B build -A x64` then `cmake --build build --config Release`.
+To rebuild it on Windows: `cmake -S native/aac_uecp -B build -A x64` then `cmake --build build --config Release`.
+<br>
+To build it on Linux (needs `cmake` and `g++`): `cmake -S native/aac_uecp -B build -DCMAKE_BUILD_TYPE=Release` then `cmake --build build`.
 <br>
 <br>
 License: FAAD2 is licensed under the GNU General Public License (GPL) v2 or later.

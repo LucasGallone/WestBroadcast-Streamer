@@ -224,11 +224,21 @@ _aac_error = None
 
 
 def aac_library():
-    """Load aac_uecp_x64.dll / aac_uecp_x86.dll from the app folder. Returns (lib, error)."""
+    """Load the AAC UECP extractor from the app folder: aac_uecp_x64.dll / aac_uecp_x86.dll on Windows,
+    aac_uecp.so elsewhere (built locally, see native/aac_uecp/CMakeLists.txt). Returns (lib, error)."""
     global _aac_lib, _aac_error
     if _aac_lib is None and _aac_error is None:
-        name = 'aac_uecp_x64.dll' if ctypes.sizeof(ctypes.c_void_p) == 8 else 'aac_uecp_x86.dll'
+        if sys.platform == 'win32':
+            name = 'aac_uecp_x64.dll' if ctypes.sizeof(ctypes.c_void_p) == 8 else 'aac_uecp_x86.dll'
+            how = ""
+        else:
+            name = 'aac_uecp.so'
+            how = (" -- build it with: cmake -S native/aac_uecp -B build -DCMAKE_BUILD_TYPE=Release"
+                   " && cmake --build build")
         path = os.path.join(base_dir(), name)
+        if not os.path.isfile(path):
+            _aac_error = f"{name} not found{how}"
+            return _aac_lib, _aac_error
         try:
             lib = ctypes.CDLL(path)
             lib.aac_decoder_init.argtypes = [_CALLBACK]
