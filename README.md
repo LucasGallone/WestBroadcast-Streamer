@@ -57,7 +57,7 @@ There are currently no plans to add other languages, in order to ensure the qual
 If you would like to contribute a translation for a language **you are a native speaker of**, please feel free to do so.
 <br>
 Any contribution is appreciated and welcome.
-## ⚙️ 1. Installation instructions for Windows
+## ⚙️ 1. For Windows users: Installation instructions
 -> [Download the entire content of the repository by clicking here.](https://github.com/LucasGallone/WestBroadcast-Streamer/archive/refs/heads/main.zip)
 <br>
 <br>
@@ -84,7 +84,7 @@ Even if nothing appears to be happening on the terminal, please wait until the p
 A Python window will open, displaying your machine's IP address, the port used by the webserver, and the default login credentials.
 <br>
 Be sure to keep this window open on the host machine (it's used for audio output), as well as the terminal!
-## ⚙️ 1b. Installation instructions for Linux (beta)
+## ⚙️ 1b. For Linux users: Installation instructions (Beta)
 -> Download or clone the repository, as for Windows.
 <br>
 <br>
